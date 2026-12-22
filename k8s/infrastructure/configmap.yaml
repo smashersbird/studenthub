@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: studenthub-config
+  namespace: studenthub
+data:
+  DB_URL: "jdbc:mysql://mysql:3306/studenthub"
+  DB_USERNAME: "studentuser"

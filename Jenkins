@@ -1,0 +1,161 @@
+pipeline {
+    agent any
+
+    tools {
+        jdk 'JDK21'
+        maven 'Maven3'
+        nodejs 'NodeJS22'
+    }
+
+    options {
+        timeout(time: 60, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    stages {
+
+        // 1. Download source code
+        stage('Checkout') {
+            steps {
+                git branch: 'main',
+                    url: 'https://github.com/smashersbird/studenthub.git'
+            }
+        }
+
+        // 2. Build Spring Boot backend
+        stage('Build Backend') {
+            steps {
+                dir('backend') {
+                    sh 'java -version'
+                    sh 'mvn -version'
+                    sh 'mvn clean package -DskipTests'
+                }
+            }
+        }
+
+        // 3. Build React frontend
+        stage('Build Frontend') {
+            steps {
+                dir('frontend') {
+                    sh 'node --version'
+                    sh 'npm --version'
+                    sh 'npm ci'
+                    sh 'npm run build'
+                }
+            }
+        }
+
+        // 4. Build Docker images
+        stage('Docker Build') {
+            steps {
+                sh '''
+                    docker build \
+                      -t tmalli834/studenthub:backend-${BUILD_NUMBER} \
+                      -f backend/Dockerfile backend/
+
+                    docker build \
+                      -t tmalli834/studenthub:frontend-${BUILD_NUMBER} \
+                      -f frontend/Dockerfile frontend/
+                '''
+            }
+        }
+
+        // 5. Push images to Docker Hub
+        stage('Push to Docker Hub') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_PASS'
+                    )
+                ]) {
+                    sh '''
+                        echo "$DOCKER_PASS" | docker login \
+                          -u "$DOCKER_USER" --password-stdin
+
+                        docker push tmalli834/studenthub:backend-${BUILD_NUMBER}
+                        docker push tmalli834/studenthub:frontend-${BUILD_NUMBER}
+
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+        // 6. Connect Jenkins to AWS EKS
+        stage('Connect to EKS') {
+            steps {
+                sh '''
+                    aws sts get-caller-identity
+
+                    aws eks update-kubeconfig \
+                      --region ap-south-1 \
+                      --name YOUR_EKS_CLUSTER_NAME
+
+                    kubectl get deployments -n studenthub
+                '''
+            }
+        }
+
+        // 7. Manual approval
+        stage('Approval for Deployment') {
+            steps {
+                timeout(time: 15, unit: 'MINUTES') {
+                    input message: 'Approve StudentHub deployment to EKS?',
+                          ok: 'Approve',
+                          submitter: 'admin'
+                }
+            }
+        }
+
+        // 8. Deploy new Docker images
+        stage('Deploy to EKS') {
+            steps {
+                sh '''
+                    kubectl set image deployment/studenthub-backend \
+                      studenthub-backend=tmalli834/studenthub:backend-${BUILD_NUMBER} \
+                      -n studenthub
+
+                    kubectl set image deployment/studenthub-frontend \
+                      studenthub-frontend=tmalli834/studenthub:frontend-${BUILD_NUMBER} \
+                      -n studenthub
+                '''
+            }
+        }
+
+        // 9. Verify deployment
+        stage('Verify Deployment') {
+            steps {
+                sh '''
+                    kubectl rollout status deployment/studenthub-backend \
+                      -n studenthub --timeout=180s
+
+                    kubectl rollout status deployment/studenthub-frontend \
+                      -n studenthub --timeout=180s
+
+                    kubectl get pods -n studenthub
+                    kubectl get services -n studenthub
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'StudentHub successfully deployed to EKS!'
+        }
+
+        failure {
+            echo 'Pipeline failed. Check Jenkins console output.'
+        }
+
+        aborted {
+            echo 'Pipeline aborted or approval timed out.'
+        }
+
+        always {
+            echo 'Jenkins pipeline execution completed.'
+        }
+    }
+}
